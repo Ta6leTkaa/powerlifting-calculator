@@ -8,6 +8,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from powerlifting_bot.db.models import LiftResult, TotalResult, User
 from powerlifting_bot.domain.movements import CATEGORIES, MOVEMENTS
+from powerlifting_bot.domain.scoring import FORMULAS
 from powerlifting_bot.domain.wilks import FORMULA_VERSION, parse_weight, wilks, wilks_total
 
 
@@ -18,6 +19,16 @@ class Service:
     async def user(self, telegram_id: int):
         async with self.sessions() as session:
             return await session.scalar(select(User).where(User.telegram_id == telegram_id))
+
+    async def set_scoring(self, telegram_id, formula):
+        if formula not in FORMULAS:
+            raise ValueError("Неизвестная формула.")
+        async with self.sessions() as session:
+            user = await session.scalar(select(User).where(User.telegram_id == telegram_id))
+            if user is None:
+                raise ValueError("Сначала создайте профиль.")
+            user.scoring = formula
+            await session.commit()
 
     async def register(self, telegram_id, nickname, sex, bodyweight, timezone):
         if not 1 <= len(nickname.strip()) <= 64:

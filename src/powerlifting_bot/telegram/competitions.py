@@ -8,9 +8,10 @@ from aiogram.utils.deep_linking import create_start_link
 
 from powerlifting_bot.competitions import EDITABLE_STATUSES, Competitions, score
 from powerlifting_bot.db.models import CompetitionEntry
+from powerlifting_bot.domain.scoring import FORMULAS
 from powerlifting_bot.domain.wilks import parse_weight, wilks
 
-from .handlers import buttons, kg, replace_panel, start
+from .handlers import buttons, kg, replace_panel, scoring_keyboard, start
 
 router = Router()
 router.message.filter(F.chat.type == "private")
@@ -41,13 +42,14 @@ form_input = (
 class Form(StatesGroup):
     title = State()
     day = State()
+    scoring = State()
     weights = State()
     comment = State()
 
 
-def result_text(entry):
+def result_text(entry, formula):
     return "\n".join(f"{label}: {kg(getattr(entry, key))} кг" for key, label in FIELDS.items()) + (
-        f"\nСумма: {kg(entry.total)} кг · {score(entry):.2f} Wilks"
+        f"\nСумма: {kg(entry.total)} кг · {score(entry, formula):.2f} {FORMULAS[formula]}"
     )
 
 
@@ -73,7 +75,7 @@ async def listing(message, competitions, user, page=0):
 
 async def card(message, competitions, user, event_id, *, edit=False):
     event, entry = await competitions.access(user.id, event_id)
-    text = f"{event.title}\nТроеборье · {event.performed_on:%d.%m.%Y}"
+    text = f"{event.title}\nТроеборье · {event.performed_on:%d.%m.%Y} · {FORMULAS[event.scoring]}"
     keys = []
     if event.organizer_id == user.id:
         link = await create_start_link(message.bot, f"comp_{event.invite}")
@@ -81,6 +83,7 @@ async def card(message, competitions, user, event_id, *, edit=False):
         keys.extend(
             [
                 [("Проверить заявки", f"comp:review:{event.id}:0")],
+                [("Изменить формулу", f"comp:scoring:{event.id}")],
                 [("Заменить ссылку", f"comp:rotate:{event.id}")],
             ]
         )
@@ -91,7 +94,7 @@ async def card(message, competitions, user, event_id, *, edit=False):
         if entry.comment:
             text += f"\nКомментарий организатора: {entry.comment}"
         if entry.bodyweight is not None:
-            text += "\n\n" + result_text(entry)
+            text += "\n\n" + result_text(entry, event.scoring)
         if entry.previous_result is not None:
             text += "\n\nВ таблице пока отображается предыдущий подтверждённый результат."
         if entry.status in EDITABLE_STATUSES:
@@ -146,7 +149,7 @@ async def edit_result_panel(message, draft, sex):
         message.bot,
         message.chat.id,
         draft["preview_id"],
-        "Изменение результата\n\n" + result_text(preview),
+        "Изменение результата\n\n" + result_text(preview, draft["scoring"]),
         buttons(*keys),
     )
 
@@ -200,6 +203,27 @@ async def action(callback, state, service):
             await card(message, competitions, user, draft["event_id"])
             return
 
+        if operation == "formula":
+            if len(args) not in {1, 2}:
+                raise ValueError("Выбери формулу из меню.")
+            formula = args[-1]
+            if len(args) == 1:
+                if await state.get_state() != Form.scoring.state:
+                    raise ValueError("Начни создание соревнования заново.")
+                draft = await state.get_data()
+                if draft.get("scoring_message_id") != message.message_id:
+                    raise ValueError("Используй последнее меню выбора формулы.")
+                event = await competitions.create(
+                    user.id, draft["title"], datetime.fromisoformat(draft["day"]).date(), formula
+                )
+                await state.clear()
+                await card(message, competitions, user, event.id, edit=True)
+            else:
+                event_id = int(args[0])
+                await competitions.set_scoring(user.id, event_id, formula)
+                await card(message, competitions, user, event_id, edit=True)
+            return
+
         await state.clear()
         numbers = [int(value) for value in args]
         if any(not 0 <= value < 2**31 for value in numbers):
@@ -211,6 +235,17 @@ async def action(callback, state, service):
             await listing(message, competitions, user, *numbers)
         elif operation == "open":
             await card(message, competitions, user, *numbers)
+        elif operation == "scoring":
+            event, _ = await competitions.access(user.id, *numbers)
+            if event.organizer_id != user.id:
+                raise ValueError("Формулу выбирает организатор.")
+            await replace_panel(
+                message.bot,
+                message.chat.id,
+                message.message_id,
+                "Выбери формулу для таблицы результатов.",
+                scoring_keyboard(f"comp:formula:{event.id}:"),
+            )
         elif operation == "rotate":
             await competitions.rotate(user.id, *numbers)
             await card(message, competitions, user, *numbers)
@@ -232,7 +267,12 @@ async def action(callback, state, service):
             if event.performed_on > datetime.now(ZoneInfo(user.timezone)).date():
                 raise ValueError("Заявку можно подать начиная с даты соревнования.")
             await state.set_state(Form.weights)
-            draft = {"event_id": event.id, "revision": entry.revision, "values": {}}
+            draft = {
+                "event_id": event.id,
+                "revision": entry.revision,
+                "values": {},
+                "scoring": event.scoring,
+            }
             if entry.bodyweight is not None:
                 values = {key: format(getattr(entry, key), ".2f") for key in FIELDS}
                 draft.update(
@@ -280,6 +320,8 @@ async def action(callback, state, service):
 
 
 async def review_page(message, competitions, user, event_id, page, show_all=0, *, panel_id=None):
+    event, _ = await competitions.access(user.id, event_id)
+    formula = event.scoring
     batch, count, page = await competitions.review_queue(user.id, event_id, page, show_all)
     heading = "Все заявки" if show_all else "На проверке"
     lines = []
@@ -288,7 +330,7 @@ async def review_page(message, competitions, user, event_id, page, show_all=0, *
         nickname = " ".join(nickname.split())
         detail = STATUSES[entry.status]
         if entry.bodyweight is not None:
-            detail += f" · {kg(entry.total)} кг · {score(entry):.2f} Wilks"
+            detail += f" · {kg(entry.total)} кг · {score(entry, formula):.2f} {FORMULAS[formula]}"
         lines.append(f"{index}. {nickname} · {detail}")
         choices.append((str(index), f"comp:entry:{event_id}:{page}:{show_all}:{entry.id}"))
     text = f"Заявки · {heading} ({count})\n\n" + ("\n".join(lines) or "Заявок пока нет.")
@@ -314,10 +356,11 @@ async def review_page(message, competitions, user, event_id, page, show_all=0, *
 
 
 async def review_card(message, competitions, user, event_id, page, show_all, entry_id):
+    event, _ = await competitions.access(user.id, event_id)
     entry, nickname = await competitions.review_entry(user.id, event_id, entry_id)
     text = f"{nickname} · {STATUSES[entry.status]}"
     if entry.bodyweight is not None:
-        text += "\n" + result_text(entry)
+        text += "\n" + result_text(entry, event.scoring)
     if entry.comment:
         text += f"\n\nКомментарий: {entry.comment}"
     actions = {
@@ -334,11 +377,13 @@ async def review_card(message, competitions, user, event_id, page, show_all, ent
 
 
 async def results_page(message, competitions, user, event_id, page):
+    event, _ = await competitions.access(user.id, event_id)
+    formula = event.scoring
     rows = await competitions.entries(user.id, event_id)
-    rows.sort(key=lambda row: (-score(row[0]), -row[0].total, row[0].id))
+    rows.sort(key=lambda row: (-score(row[0], formula), -row[0].total, row[0].id))
     batch = rows[page * 8 : page * 8 + 9]
     lines = [
-        f"{index}. {nickname} · {kg(entry.total)} кг · {score(entry):.2f} Wilks"
+        f"{index}. {nickname} · {kg(entry.total)} кг · {score(entry, formula):.2f} {FORMULAS[formula]}"
         for index, (entry, nickname) in enumerate(batch[:8], start=page * 8 + 1)
     ]
     text = "Таблица результатов\n\n" + ("\n".join(lines) or "Подтверждённых результатов пока нет.")
@@ -363,18 +408,18 @@ async def title(message, state):
 
 
 @router.message(Form.day, form_input)
-async def day(message, state, service):
+async def day(message, state):
     try:
         performed_on = datetime.strptime(message.text.strip(), "%d.%m.%Y").date()
     except ValueError:
         await message.answer("Введи существующую дату в формате ДД.ММ.ГГГГ.")
         return
-    user = await service.user(message.from_user.id)
-    competitions = Competitions(service.sessions)
-    draft = await state.get_data()
-    event = await competitions.create(user.id, draft["title"], performed_on)
-    await state.clear()
-    await card(message, competitions, user, event.id)
+    await state.update_data(day=performed_on.isoformat())
+    await state.set_state(Form.scoring)
+    sent = await message.answer(
+        "По какой формуле распределять места?", reply_markup=scoring_keyboard("comp:formula:")
+    )
+    await state.update_data(scoring_message_id=sent.message_id)
 
 
 @router.message(Form.weights, form_input)
@@ -410,7 +455,8 @@ async def weights(message, state, service):
             sex=user.sex, **{key: parse_weight(v) for key, v in values.items()}
         )
         sent = await message.answer(
-            result_text(preview), reply_markup=buttons([("Отправить на проверку", "comp:save")])
+            result_text(preview, draft["scoring"]),
+            reply_markup=buttons([("Отправить на проверку", "comp:save")]),
         )
         await state.update_data(preview_id=sent.message_id)
 

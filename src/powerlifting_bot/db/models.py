@@ -31,6 +31,7 @@ class User(Base):
     )
     id: Mapped[int] = mapped_column(primary_key=True)
     telegram_id: Mapped[int] = mapped_column(BigInteger, unique=True)
+    scoring: Mapped[str] = mapped_column(String(8), server_default="wilks")
     nickname: Mapped[str] = mapped_column(String(64))
     sex: Mapped[str] = mapped_column(String(10))
     bodyweight: Mapped[Decimal] = mapped_column(Numeric(6, 2))
@@ -103,6 +104,7 @@ class Competition(Base):
     __tablename__ = "competitions"
 
     id: Mapped[int] = mapped_column(primary_key=True)
+    scoring: Mapped[str] = mapped_column(String(8), server_default="wilks")
     organizer_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
     title: Mapped[str] = mapped_column(String(80))
     performed_on: Mapped[date] = mapped_column(Date)

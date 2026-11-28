@@ -33,9 +33,15 @@ async def test_upgrade_keeps_existing_results_and_backfills_total_lifts(tmp_path
     engine = create_async_engine(database_url)
     service = Service(async_sessionmaker(engine, expire_on_commit=False))
     try:
-        user = await service.register(123, "Атлет", "male", Decimal(85), "UTC")
         # Seed the old schema without relying on new ORM columns or service behavior.
         async with engine.begin() as connection:
+            await connection.execute(
+                text("""
+                INSERT INTO users (id, telegram_id, nickname, sex, bodyweight, timezone, created_at)
+                VALUES (1, 123, 'Атлет', 'male', 85, 'UTC', :now)
+            """),
+                {"now": datetime.now(UTC).isoformat()},
+            )
             await connection.execute(
                 text("""
                 INSERT INTO lift_results (user_id, movement, lifted, bodyweight, sex,
@@ -43,11 +49,11 @@ async def test_upgrade_keeps_existing_results_and_backfills_total_lifts(tmp_path
                 VALUES (:user_id, 'bench', 130, 85, 'male', 'wilks_original',
                     '2020-01-02', 'old', :now, :now)
             """),
-                {"user_id": user.id, "now": datetime.now(UTC).isoformat()},
+                {"user_id": 1, "now": datetime.now(UTC).isoformat()},
             )
         async with service.sessions() as session:
             total = TotalResult(
-                user_id=user.id,
+                user_id=1,
                 squat=Decimal(200),
                 bench=Decimal(130),
                 deadlift=Decimal(220),
@@ -62,6 +68,7 @@ async def test_upgrade_keeps_existing_results_and_backfills_total_lifts(tmp_path
             total_id = total.id
         migrate("upgrade", "head")
         migrate("check")
+        assert (await service.user(123)).scoring == "wilks"
         bench_rows = await service.history(123, category="bench")
         assert len(bench_rows) == 2
         assert len(await service.history(123, category="squat")) == 1

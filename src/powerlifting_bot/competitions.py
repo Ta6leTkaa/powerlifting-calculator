@@ -7,14 +7,15 @@ from sqlalchemy import and_, case, func, or_, select
 from sqlalchemy.exc import IntegrityError
 
 from powerlifting_bot.db.models import Competition, CompetitionEntry, User
+from powerlifting_bot.domain.scoring import FORMULAS, points
 from powerlifting_bot.domain.wilks import FORMULA_VERSION, parse_weight, wilks_total
 
 RESULT_WEIGHTS = ("bodyweight", "squat", "bench", "deadlift")
 EDITABLE_STATUSES = {"admitted", "returned", "submitted", "approved"}
 
 
-def score(entry):
-    return wilks_total(entry.sex, entry.bodyweight, entry.squat, entry.bench, entry.deadlift)
+def score(entry, formula="wilks"):
+    return points(formula, entry.sex, entry.bodyweight, entry.total, "total")
 
 
 def published_result(entry):
@@ -34,14 +35,34 @@ class Competitions:
     def __init__(self, sessions):
         self.sessions = sessions
 
-    async def create(self, user_id, title, day):
+    async def create(self, user_id, title, day, formula="wilks"):
+        if formula not in FORMULAS:
+            raise ValueError("Неизвестная формула.")
         async with self.sessions() as session:
             event = Competition(
-                organizer_id=user_id, title=title, performed_on=day, invite=token_urlsafe(24)
+                organizer_id=user_id,
+                title=title,
+                performed_on=day,
+                scoring=formula,
+                invite=token_urlsafe(24),
             )
             session.add(event)
             await session.commit()
             return event
+
+    async def set_scoring(self, user_id, event_id, formula):
+        if formula not in FORMULAS:
+            raise ValueError("Неизвестная формула.")
+        async with self.sessions() as session:
+            event = await session.scalar(
+                select(Competition).where(
+                    Competition.id == event_id, Competition.organizer_id == user_id
+                )
+            )
+            if event is None:
+                raise ValueError("Формулу выбирает организатор.")
+            event.scoring = formula
+            await session.commit()
 
     async def join(self, user_id, invite):
         async with self.sessions() as session:

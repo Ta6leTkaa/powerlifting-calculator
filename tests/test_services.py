@@ -350,3 +350,20 @@ async def test_competition_update_preserves_published_result_until_approval(serv
     [[published, _]] = await competitions.entries(owner.id, event.id)
     assert published.total == D(545)
     assert published.previous_result is None
+
+
+async def test_scoring_preferences_are_independent_and_organizer_can_change_formula(service):
+    from powerlifting_bot.competitions import Competitions
+
+    owner = await service.register(123, "Организатор", "male", D(85), "UTC")
+    guest = await service.register(456, "Гость", "female", D(63), "UTC")
+    competitions = Competitions(service.sessions)
+    event = await competitions.create(owner.id, "Кубок", date(2020, 1, 1), "dots")
+    assert event.scoring == "dots"
+    await service.set_scoring(owner.telegram_id, "gl")
+    assert (await service.user(owner.telegram_id)).scoring == "gl"
+    assert (await competitions.access(owner.id, event.id))[0].scoring == "dots"
+    with pytest.raises(ValueError):
+        await competitions.set_scoring(guest.id, event.id, "wilks")
+    await competitions.set_scoring(owner.id, event.id, "wilks")
+    assert (await competitions.access(owner.id, event.id))[0].scoring == "wilks"

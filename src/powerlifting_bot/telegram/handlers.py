@@ -20,7 +20,8 @@ from aiogram.types import (
 from powerlifting_bot.competitions import Competitions
 from powerlifting_bot.config import Settings
 from powerlifting_bot.domain.movements import CATEGORIES, MOVEMENTS
-from powerlifting_bot.domain.wilks import parse_weight, wilks, wilks_total
+from powerlifting_bot.domain.scoring import FORMULAS, points_text
+from powerlifting_bot.domain.wilks import parse_weight, wilks
 from powerlifting_bot.services import Service
 
 router = Router()
@@ -132,18 +133,19 @@ async def registration_weight(
 
 @router.message(Command("profile"))
 @router.message(F.text == "Профиль")
-async def profile(message: Message, service: Service):
-    user = await service.user(message.from_user.id)
+async def profile(message: Message, service: Service, telegram_id=None):
+    telegram_id = telegram_id or message.from_user.id
+    user = await service.user(telegram_id)
     if not user:
         await message.answer("Сначала создайте профиль: /start")
         return
     sex_label = "мужской" if user.sex == "male" else "женский"
-    best = await service.best_results(message.from_user.id)
+    best = await service.best_results(telegram_id)
     records = []
     for category in ("bench", "squat", "deadlift", "total"):
         row = best[category]
         value = (
-            f"{kg(row.lifted)} кг ({score_for(row_data(row)):.2f} Wilks) · {row.performed_on:%d.%m.%Y}"
+            f"{kg(row.lifted)} кг ({score_for(row_data(row), user.scoring)}) · {row.performed_on:%d.%m.%Y}"
             if row
             else "нет записей"
         )
@@ -151,10 +153,25 @@ async def profile(message: Message, service: Service):
     await message.answer(
         f"Ник: {user.nickname}\nПол для расчёта: {sex_label}\n"
         f"Масса тела: {user.bodyweight:g} кг\nЧасовой пояс: {user.timezone}"
-        + "\n\nЛучшие результаты по весу\n"
+        + f"\nФормула: {FORMULAS[user.scoring]}\n\nЛучшие результаты по весу\n"
         + "\n".join(records),
-        reply_markup=MENU,
+        reply_markup=scoring_keyboard("profile-score:"),
     )
+
+
+def scoring_keyboard(prefix):
+    return buttons([(label, f"{prefix}{key}") for key, label in FORMULAS.items()])
+
+
+@router.callback_query(F.data.startswith("profile-score:"))
+async def profile_scoring(callback: CallbackQuery, service: Service):
+    try:
+        await service.set_scoring(callback.from_user.id, callback.data.split(":")[1])
+    except ValueError as error:
+        await callback.answer(str(error))
+        return
+    await callback.answer("Формула сохранена")
+    await profile(callback.message, service, telegram_id=callback.from_user.id)
 
 
 def category_keyboard(prefix):
@@ -177,6 +194,7 @@ async def start_result(
         input_movement="squat" if movement == "total" else movement,
         lifts={},
         sex=user.sex,
+        scoring=user.scoring,
         performed_on=datetime.now(ZoneInfo(user.timezone)).date().isoformat(),
         submission_key=str(uuid4()),
     )
@@ -222,14 +240,14 @@ async def entry_category(callback: CallbackQuery, state: FSMContext, service: Se
     await start_result(callback.message, state, service, movement, callback.from_user.id)
 
 
-def score_for(data):
-    if data.get("movement") == "total":
-        return wilks_total(
-            data["sex"],
-            Decimal(data["bodyweight"]),
-            **{key: Decimal(value) for key, value in data["lifts"].items()},
-        )
-    return wilks(data["sex"], Decimal(data["bodyweight"]), Decimal(data["lifted"]))
+def score_for(data, formula=None):
+    return points_text(
+        formula or data.get("scoring", "wilks"),
+        data["sex"],
+        Decimal(data["bodyweight"]),
+        Decimal(data["lifted"]),
+        data["movement"],
+    )
 
 
 def lift_text(data):
@@ -287,8 +305,7 @@ async def preview(message: Message, state: FSMContext):
     date = datetime.strptime(data["performed_on"], "%Y-%m-%d").strftime("%d.%m.%Y")
     await state.set_state(Bench.confirm)
     text = (
-        f"{lift_text(data)}\nМасса тела: {kg(data['bodyweight'])} кг\n"
-        f"Дата: {date}\nWilks · {CATEGORIES[data.get('movement', 'bench')]}: {score:.2f} балла"
+        f"{lift_text(data)}\nМасса тела: {kg(data['bodyweight'])} кг\nДата: {date}\nБаллы: {score}"
     )
     if data.get("result_id"):
         await edit_panel(
@@ -372,7 +389,7 @@ async def bodyweight(message: Message, state: FSMContext):
     data = await state.get_data()
     try:
         value = parse_weight(message.text or "")
-        score_for({**data, "bodyweight": str(value)})
+        wilks(data["sex"], value, Decimal(1))
     except ValueError as error:
         await message.answer(str(error))
         return
@@ -509,6 +526,7 @@ async def save(callback: CallbackQuery, state: FSMContext, service: Service):
 async def show_history(
     message: Message, telegram_id: int, service: Service, page: int, *, edit=False, category="bench"
 ):
+    user = await service.user(telegram_id)
     rows = await service.history(telegram_id, page, category=category)
     # A date change or deletion may have removed the last record on this page.
     if not rows and page > 0:
@@ -520,9 +538,9 @@ async def show_history(
     entries = []
     choices = []
     for number, row in enumerate(rows[:5], start=1):
-        score = score_for(row_data(row))
+        score = score_for(row_data(row), user.scoring)
         entries.append(
-            f"{number}. {row.performed_on:%d.%m.%Y} · {CATEGORIES[row.movement]} {kg(row.lifted)} кг · {score:.2f} Wilks"
+            f"{number}. {row.performed_on:%d.%m.%Y} · {CATEGORIES[row.movement]} {kg(row.lifted)} кг · {score}"
         )
         choices.append((str(number), record_key("view", row.id, page, category)))
     navigation = []
@@ -570,7 +588,8 @@ async def show_card(
             buttons([("← К истории", history_key(page, category))]),
         )
         return
-    score = score_for(row_data(row))
+    user = await service.user(telegram_id)
+    score = score_for(row_data(row), user.scoring)
     linked_total_id = getattr(row, "total_result_id", None)
     actions = (
         [("Открыть троеборье", record_key("view", linked_total_id, 0, "total"))]
@@ -587,7 +606,7 @@ async def show_card(
         message.message_id,
         notice + f"{CATEGORIES[row.movement]} · {row.performed_on:%d.%m.%Y}\n\n"
         f"{lift_text(row_data(row))}\nМасса тела: {kg(row.bodyweight)} кг\n"
-        f"Wilks: {score:.2f}" + source,
+        f"Баллы: {score}" + source,
         buttons(
             actions,
             [("← К истории", history_key(page, category))],
@@ -683,7 +702,9 @@ async def record_action(callback: CallbackQuery, state: FSMContext, service: Ser
             callback.message, callback.from_user.id, service, result_id, page, category=category
         )
     elif action == "edit":
+        user = await service.user(callback.from_user.id)
         await state.update_data(
+            scoring=user.scoring,
             **row_data(row),
             result_id=row.id,
             history_page=page,
