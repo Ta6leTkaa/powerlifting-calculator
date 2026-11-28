@@ -104,6 +104,7 @@ class Competition(Base):
     __tablename__ = "competitions"
 
     id: Mapped[int] = mapped_column(primary_key=True)
+    movement: Mapped[str] = mapped_column(String(8), server_default="total")
     scoring: Mapped[str] = mapped_column(String(8), server_default="wilks")
     organizer_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
     title: Mapped[str] = mapped_column(String(80))

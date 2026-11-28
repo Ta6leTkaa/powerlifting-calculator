@@ -7,15 +7,24 @@ from sqlalchemy import and_, case, func, or_, select
 from sqlalchemy.exc import IntegrityError
 
 from powerlifting_bot.db.models import Competition, CompetitionEntry, User
+from powerlifting_bot.domain.movements import CATEGORIES
 from powerlifting_bot.domain.scoring import FORMULAS, points
-from powerlifting_bot.domain.wilks import FORMULA_VERSION, parse_weight, wilks_total
+from powerlifting_bot.domain.wilks import FORMULA_VERSION, parse_weight, wilks
 
 RESULT_WEIGHTS = ("bodyweight", "squat", "bench", "deadlift")
 EDITABLE_STATUSES = {"admitted", "returned", "submitted", "approved"}
 
 
-def score(entry, formula="wilks"):
-    return points(formula, entry.sex, entry.bodyweight, entry.total, "total")
+def allowed_formulas(movement):
+    return tuple(key for key in FORMULAS if key != "gl" or movement in {"total", "bench"})
+
+
+def result_fields(movement):
+    return RESULT_WEIGHTS if movement == "total" else ("bodyweight", movement)
+
+
+def score(entry, formula="wilks", movement="total"):
+    return points(formula, entry.sex, entry.bodyweight, entry.total, movement)
 
 
 def published_result(entry):
@@ -35,15 +44,16 @@ class Competitions:
     def __init__(self, sessions):
         self.sessions = sessions
 
-    async def create(self, user_id, title, day, formula="wilks"):
-        if formula not in FORMULAS:
-            raise ValueError("Неизвестная формула.")
+    async def create(self, user_id, title, day, formula="wilks", movement="total"):
+        if movement not in CATEGORIES or formula not in allowed_formulas(movement):
+            raise ValueError("Выбери формулу, доступную для этой дисциплины.")
         async with self.sessions() as session:
             event = Competition(
                 organizer_id=user_id,
                 title=title,
                 performed_on=day,
                 scoring=formula,
+                movement=movement,
                 invite=token_urlsafe(24),
             )
             session.add(event)
@@ -61,6 +71,8 @@ class Competitions:
             )
             if event is None:
                 raise ValueError("Формулу выбирает организатор.")
+            if formula not in allowed_formulas(event.movement):
+                raise ValueError("Формула недоступна для этой дисциплины.")
             event.scoring = formula
             await session.commit()
 
@@ -232,12 +244,16 @@ class Competitions:
         return row
 
     async def submit(self, user, event_id, values, revision):
-        weights = {name: parse_weight(values[name]) for name in RESULT_WEIGHTS}
-        wilks_total(user.sex, **weights)
         async with self.sessions() as session:
             event = await session.get(Competition, event_id)
             if event is None or event.performed_on > datetime.now(ZoneInfo(user.timezone)).date():
                 raise ValueError("Заявку можно подать начиная с даты соревнования.")
+            required = result_fields(event.movement)
+            if set(values) != set(required):
+                raise ValueError("Заполни все поля для этой дисциплины.")
+            weights = {name: Decimal(0) for name in RESULT_WEIGHTS}
+            weights.update({name: parse_weight(values[name]) for name in required})
+            wilks(user.sex, weights["bodyweight"], Decimal(1))
             entry = await session.scalar(
                 select(CompetitionEntry)
                 .where(

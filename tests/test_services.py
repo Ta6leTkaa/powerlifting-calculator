@@ -367,3 +367,36 @@ async def test_scoring_preferences_are_independent_and_organizer_can_change_form
         await competitions.set_scoring(guest.id, event.id, "wilks")
     await competitions.set_scoring(owner.id, event.id, "wilks")
     assert (await competitions.access(owner.id, event.id))[0].scoring == "wilks"
+
+
+@pytest.mark.parametrize(
+    "movement,formula", [("bench", "gl"), ("squat", "dots"), ("deadlift", "wilks")]
+)
+async def test_single_lift_competition_review_and_update(service, movement, formula):
+    from powerlifting_bot.competitions import Competitions, score
+    from powerlifting_bot.domain.scoring import points
+
+    owner = await service.register(123, "Атлет", "male", D(85), "UTC")
+    competitions = Competitions(service.sessions)
+    event = await competitions.create(owner.id, "Кубок", date(2020, 1, 1), formula, movement)
+    await competitions.enroll_organizer(owner.id, event.id)
+    _, entry = await competitions.access(owner.id, event.id)
+    with pytest.raises(ValueError):
+        await competitions.submit(owner, event.id, {"bodyweight": "85"}, entry.revision)
+    values = {"bodyweight": "85", movement: "150"}
+    await competitions.submit(owner, event.id, values, entry.revision)
+    assert await competitions.entries(owner.id, event.id) == []
+    _, entry = await competitions.access(owner.id, event.id)
+    await competitions.moderate(owner.id, entry.id, entry.revision, "approve")
+    _, entry = await competitions.access(owner.id, event.id)
+    await competitions.submit(owner, event.id, {**values, movement: "155"}, entry.revision)
+    [[published, _]] = await competitions.entries(owner.id, event.id)
+    assert published.total == D(150)
+    assert score(published, formula, movement) == points(formula, "male", D(85), D(150), movement)
+    _, entry = await competitions.access(owner.id, event.id)
+    await competitions.moderate(owner.id, entry.id, entry.revision, "approve")
+    [[published, _]] = await competitions.entries(owner.id, event.id)
+    assert published.total == D(155)
+    if movement != "bench":
+        with pytest.raises(ValueError):
+            await competitions.set_scoring(owner.id, event.id, "gl")
