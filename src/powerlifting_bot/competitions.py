@@ -1,0 +1,266 @@
+from datetime import datetime
+from decimal import Decimal
+from secrets import token_urlsafe
+from zoneinfo import ZoneInfo
+
+from sqlalchemy import and_, case, func, or_, select
+from sqlalchemy.exc import IntegrityError
+
+from powerlifting_bot.db.models import Competition, CompetitionEntry, User
+from powerlifting_bot.domain.wilks import FORMULA_VERSION, parse_weight, wilks_total
+
+RESULT_WEIGHTS = ("bodyweight", "squat", "bench", "deadlift")
+EDITABLE_STATUSES = {"admitted", "returned", "submitted", "approved"}
+
+
+def score(entry):
+    return wilks_total(entry.sex, entry.bodyweight, entry.squat, entry.bench, entry.deadlift)
+
+
+def published_result(entry):
+    snapshot = entry.previous_result
+    if snapshot is None:
+        return entry
+    return CompetitionEntry(
+        id=entry.id,
+        status="approved",
+        sex=snapshot["sex"],
+        formula_version=snapshot["formula_version"],
+        **{name: Decimal(snapshot[name]) for name in RESULT_WEIGHTS},
+    )
+
+
+class Competitions:
+    def __init__(self, sessions):
+        self.sessions = sessions
+
+    async def create(self, user_id, title, day):
+        async with self.sessions() as session:
+            event = Competition(
+                organizer_id=user_id, title=title, performed_on=day, invite=token_urlsafe(24)
+            )
+            session.add(event)
+            await session.commit()
+            return event
+
+    async def join(self, user_id, invite):
+        async with self.sessions() as session:
+            event = await session.scalar(
+                select(Competition).where(Competition.invite == invite).with_for_update()
+            )
+            if event is None:
+                raise ValueError("Приглашение больше не действует.")
+            if event.organizer_id != user_id:
+                existing = await session.scalar(
+                    select(CompetitionEntry.id).where(
+                        CompetitionEntry.competition_id == event.id,
+                        CompetitionEntry.user_id == user_id,
+                    )
+                )
+                if existing is None:
+                    session.add(
+                        CompetitionEntry(
+                            competition_id=event.id, user_id=user_id, status="joined_pending"
+                        )
+                    )
+                    try:
+                        await session.commit()
+                    except IntegrityError:
+                        event_id = event.id
+                        await session.rollback()
+                        existing = await session.scalar(
+                            select(CompetitionEntry.id).where(
+                                CompetitionEntry.competition_id == event_id,
+                                CompetitionEntry.user_id == user_id,
+                            )
+                        )
+                        if existing is None:
+                            raise
+                        return event_id
+            return event.id
+
+    async def enroll_organizer(self, user_id, event_id):
+        async with self.sessions() as session:
+            event = await session.scalar(
+                select(Competition)
+                .where(Competition.id == event_id, Competition.organizer_id == user_id)
+                .with_for_update()
+            )
+            if event is None:
+                raise ValueError("Только организатор может записаться этой кнопкой.")
+            existing = await session.scalar(
+                select(CompetitionEntry.id).where(
+                    CompetitionEntry.competition_id == event_id, CompetitionEntry.user_id == user_id
+                )
+            )
+            if existing is None:
+                session.add(
+                    CompetitionEntry(competition_id=event_id, user_id=user_id, status="admitted")
+                )
+                await session.commit()
+
+    @staticmethod
+    def visible(user_id):
+        return (
+            select(Competition, CompetitionEntry)
+            .outerjoin(
+                CompetitionEntry,
+                and_(
+                    CompetitionEntry.competition_id == Competition.id,
+                    CompetitionEntry.user_id == user_id,
+                ),
+            )
+            .where(or_(Competition.organizer_id == user_id, CompetitionEntry.id.is_not(None)))
+        )
+
+    async def events(self, user_id, page):
+        async with self.sessions() as session:
+            return (
+                await session.execute(
+                    self.visible(user_id)
+                    .order_by(Competition.performed_on.desc(), Competition.id.desc())
+                    .offset(page * 8)
+                    .limit(9)
+                )
+            ).all()
+
+    async def access(self, user_id, event_id):
+        async with self.sessions() as session:
+            row = (
+                await session.execute(self.visible(user_id).where(Competition.id == event_id))
+            ).one_or_none()
+            if row is None:
+                raise ValueError("Соревнование недоступно.")
+            return row
+
+    async def rotate(self, user_id, event_id):
+        async with self.sessions() as session:
+            event = await session.scalar(
+                select(Competition)
+                .where(Competition.id == event_id, Competition.organizer_id == user_id)
+                .with_for_update()
+            )
+            if event is None:
+                raise ValueError("Приглашениями управляет организатор.")
+            event.invite = token_urlsafe(24)
+            await session.commit()
+
+    async def entries(self, user_id, event_id, *, review=False):
+        event, entry = await self.access(user_id, event_id)
+        owner = event.organizer_id == user_id
+        if (review and not owner) or (not owner and entry.status == "joined_pending"):
+            raise ValueError("Доступ появится после подтверждения вступления.")
+        async with self.sessions() as session:
+            query = (
+                select(CompetitionEntry, User.nickname)
+                .join(User)
+                .where(CompetitionEntry.competition_id == event_id)
+            )
+            if not review:
+                query = query.where(
+                    or_(
+                        CompetitionEntry.status == "approved",
+                        CompetitionEntry.previous_result.is_not(None),
+                    )
+                )
+            rows = (await session.execute(query.order_by(CompetitionEntry.id))).all()
+            if review:
+                return rows
+            return [(published_result(entry), nickname) for entry, nickname in rows]
+
+    async def review_queue(self, user_id, event_id, page, show_all):
+        event, _ = await self.access(user_id, event_id)
+        if event.organizer_id != user_id:
+            raise ValueError("Заявки проверяет организатор.")
+        query = (
+            select(CompetitionEntry, User.nickname)
+            .join(User)
+            .where(CompetitionEntry.competition_id == event_id)
+        )
+        pending = CompetitionEntry.status.in_(("joined_pending", "submitted"))
+        if not show_all:
+            query = query.where(pending)
+        async with self.sessions() as session:
+            count = await session.scalar(select(func.count()).select_from(query.subquery()))
+            page = min(page, max(0, (count - 1) // 8))
+            rows = (
+                await session.execute(
+                    query.order_by(case((pending, 0), else_=1), CompetitionEntry.id)
+                    .offset(page * 8)
+                    .limit(9)
+                )
+            ).all()
+        return rows, count, page
+
+    async def review_entry(self, user_id, event_id, entry_id):
+        async with self.sessions() as session:
+            row = (
+                await session.execute(
+                    select(CompetitionEntry, User.nickname)
+                    .join(User, User.id == CompetitionEntry.user_id)
+                    .join(Competition, Competition.id == CompetitionEntry.competition_id)
+                    .where(
+                        Competition.organizer_id == user_id,
+                        Competition.id == event_id,
+                        CompetitionEntry.id == entry_id,
+                    )
+                )
+            ).one_or_none()
+        if row is None:
+            raise ValueError("Заявка недоступна.")
+        return row
+
+    async def submit(self, user, event_id, values, revision):
+        weights = {name: parse_weight(values[name]) for name in RESULT_WEIGHTS}
+        wilks_total(user.sex, **weights)
+        async with self.sessions() as session:
+            event = await session.get(Competition, event_id)
+            if event is None or event.performed_on > datetime.now(ZoneInfo(user.timezone)).date():
+                raise ValueError("Заявку можно подать начиная с даты соревнования.")
+            entry = await session.scalar(
+                select(CompetitionEntry)
+                .where(
+                    CompetitionEntry.competition_id == event_id, CompetitionEntry.user_id == user.id
+                )
+                .with_for_update()
+            )
+            if entry is None or entry.status not in EDITABLE_STATUSES or entry.revision != revision:
+                raise ValueError("Заявка изменилась. Откройте соревнование заново.")
+            if entry.status == "approved":
+                entry.previous_result = {
+                    **{name: str(getattr(entry, name)) for name in RESULT_WEIGHTS},
+                    "sex": entry.sex,
+                    "formula_version": entry.formula_version,
+                }
+            for name, value in weights.items():
+                setattr(entry, name, value)
+            entry.sex = user.sex
+            entry.formula_version = FORMULA_VERSION
+            entry.status = "submitted"
+            entry.comment = None
+            entry.revision += 1
+            await session.commit()
+
+    async def moderate(self, user_id, entry_id, revision, action, comment=None):
+        async with self.sessions() as session:
+            entry = await session.scalar(
+                select(CompetitionEntry)
+                .join(Competition)
+                .where(Competition.organizer_id == user_id, CompetitionEntry.id == entry_id)
+                .with_for_update(of=CompetitionEntry)
+            )
+            transitions = {
+                "admit": ({"joined_pending"}, "admitted"),
+                "approve": ({"submitted"}, "approved"),
+                "return": ({"submitted", "approved"}, "returned"),
+            }
+            allowed, target = transitions[action]
+            if entry is None or entry.revision != revision or entry.status not in allowed:
+                raise ValueError("Заявка недоступна или уже изменилась.")
+            if action == "approve":
+                entry.previous_result = None
+            entry.status = target
+            entry.comment = comment
+            entry.revision += 1
+            await session.commit()
+            return entry.competition_id

@@ -2,6 +2,7 @@ from datetime import UTC, date, datetime
 from decimal import Decimal
 
 from sqlalchemy import (
+    JSON,
     BigInteger,
     CheckConstraint,
     Date,
@@ -96,3 +97,46 @@ class TotalResult(Base):
     @property
     def movement(self):
         return "total"
+
+
+class Competition(Base):
+    __tablename__ = "competitions"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    organizer_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
+    title: Mapped[str] = mapped_column(String(80))
+    performed_on: Mapped[date] = mapped_column(Date)
+    invite: Mapped[str] = mapped_column(String(40), unique=True)
+
+
+class CompetitionEntry(Base):
+    __tablename__ = "competition_entries"
+    __table_args__ = (
+        UniqueConstraint("competition_id", "user_id"),
+        CheckConstraint(
+            "status IN ('joined_pending','admitted','submitted','returned','approved')"
+        ),
+        CheckConstraint(
+            "status IN ('joined_pending','admitted') OR "
+            "(bodyweight IS NOT NULL AND squat IS NOT NULL AND bench IS NOT NULL "
+            "AND deadlift IS NOT NULL AND sex IS NOT NULL AND formula_version IS NOT NULL)"
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    competition_id: Mapped[int] = mapped_column(ForeignKey("competitions.id"))
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
+    status: Mapped[str] = mapped_column(String(20))
+    bodyweight: Mapped[Decimal | None] = mapped_column(Numeric(6, 2))
+    squat: Mapped[Decimal | None] = mapped_column(Numeric(6, 2))
+    bench: Mapped[Decimal | None] = mapped_column(Numeric(6, 2))
+    deadlift: Mapped[Decimal | None] = mapped_column(Numeric(6, 2))
+    sex: Mapped[str | None] = mapped_column(String(10))
+    formula_version: Mapped[str | None] = mapped_column(String(32))
+    comment: Mapped[str | None] = mapped_column(String(300))
+    revision: Mapped[int] = mapped_column(default=0)
+    previous_result: Mapped[dict | None] = mapped_column(JSON(none_as_null=True))
+
+    @property
+    def total(self):
+        return self.squat + self.bench + self.deadlift

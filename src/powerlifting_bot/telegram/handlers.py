@@ -17,6 +17,7 @@ from aiogram.types import (
     ReplyKeyboardMarkup,
 )
 
+from powerlifting_bot.competitions import Competitions
 from powerlifting_bot.config import Settings
 from powerlifting_bot.domain.movements import CATEGORIES, MOVEMENTS
 from powerlifting_bot.domain.wilks import parse_weight, wilks, wilks_total
@@ -29,7 +30,7 @@ router.callback_query.filter(F.message.chat.type == "private")
 MENU = ReplyKeyboardMarkup(
     keyboard=[
         [KeyboardButton(text="Записать результат"), KeyboardButton(text="История")],
-        [KeyboardButton(text="Профиль")],
+        [KeyboardButton(text="Профиль"), KeyboardButton(text="Соревнования")],
     ],
     resize_keyboard=True,
 )
@@ -117,6 +118,16 @@ async def registration_weight(
         return
     await state.clear()
     await message.answer(f"Профиль {user.nickname} создан!", reply_markup=MENU)
+    if invite := data.get("competition_invite"):
+        try:
+            event_id = await Competitions(service.sessions).join(user.id, invite)
+        except ValueError as error:
+            await message.answer(str(error))
+        else:
+            await message.answer(
+                "Приглашение принято. Статус доступен в карточке соревнования.",
+                reply_markup=buttons([("Открыть соревнование", f"comp:open:{event_id}")]),
+            )
 
 
 @router.message(Command("profile"))

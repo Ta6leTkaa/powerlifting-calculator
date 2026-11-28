@@ -228,3 +228,125 @@ async def test_best_results_choose_weight_before_date_and_use_full_history(servi
     assert (await service.best_results(123))["bench"].id == record.id
     newer = await service.add_bench(123, D(150), D(85), date(2020, 2, 1), "same-weight")
     assert (await service.best_results(123))["bench"].id == newer.id
+
+
+async def test_private_competition_and_result_review(service):
+    from powerlifting_bot.competitions import Competitions
+
+    owner = await service.register(123, "Организатор", "male", D(85), "UTC")
+    first = await service.register(456, "Первый", "male", D(80), "UTC")
+    second = await service.register(789, "Второй", "female", D(60), "UTC")
+    competitions = Competitions(service.sessions)
+    event = await competitions.create(owner.id, "Кубок", date(2020, 1, 1))
+    assert await competitions.join(first.id, event.invite) == event.id
+    await competitions.rotate(owner.id, event.id)
+    with pytest.raises(ValueError):
+        await competitions.join(second.id, event.invite)
+    with pytest.raises(ValueError):
+        await competitions.entries(second.id, event.id)
+    current, _ = await competitions.access(owner.id, event.id)
+    await competitions.join(second.id, current.invite)
+    with pytest.raises(ValueError):
+        await competitions.entries(first.id, event.id)
+    with pytest.raises(ValueError):
+        await competitions.entries(first.id, event.id, review=True)
+    rows = await competitions.entries(owner.id, event.id, review=True)
+    assert len(rows) == 2
+    for entry, _ in rows:
+        await competitions.moderate(owner.id, entry.id, entry.revision, "admit")
+    values = {"bodyweight": "82", "squat": "180", "bench": "130", "deadlift": "220"}
+    for user in (first, second):
+        _, entry = await competitions.access(user.id, event.id)
+        await competitions.submit(user, event.id, values, entry.revision)
+    assert await competitions.entries(first.id, event.id) == []
+    _, entry = await competitions.access(first.id, event.id)
+    with pytest.raises(ValueError):
+        await competitions.moderate(second.id, entry.id, entry.revision, "approve")
+    await competitions.moderate(owner.id, entry.id, entry.revision, "approve")
+    board = await competitions.entries(second.id, event.id)
+    assert [(row.total, name) for row, name in board] == [(D(530), "Первый")]
+    await competitions.moderate(owner.id, entry.id, board[0][0].revision, "return", "Уточни вес")
+    assert await competitions.entries(second.id, event.id) == []
+    _, returned = await competitions.access(first.id, event.id)
+    assert returned.comment == "Уточни вес"
+    await competitions.submit(first, event.id, {**values, "bench": "140"}, returned.revision)
+    with pytest.raises(ValueError):
+        await competitions.moderate(owner.id, entry.id, entry.revision, "approve")
+    assert await service.history(first.telegram_id) == []
+
+
+async def test_organizer_can_submit_own_result(service):
+    from powerlifting_bot.competitions import Competitions
+
+    owner = await service.register(123, "Организатор", "male", D(85), "UTC")
+    guest = await service.register(456, "Гость", "male", D(80), "UTC")
+    competitions = Competitions(service.sessions)
+    event = await competitions.create(owner.id, "Кубок", date(2020, 1, 1))
+    with pytest.raises(ValueError):
+        await competitions.enroll_organizer(guest.id, event.id)
+    await competitions.enroll_organizer(owner.id, event.id)
+    _, entry = await competitions.access(owner.id, event.id)
+    assert entry.status == "admitted"
+    weights = {"bodyweight": "85", "squat": "180", "bench": "130", "deadlift": "220"}
+    await competitions.submit(owner, event.id, weights, entry.revision)
+    await competitions.enroll_organizer(owner.id, event.id)
+    assert await competitions.entries(owner.id, event.id) == []
+    _, submitted = await competitions.access(owner.id, event.id)
+    await competitions.moderate(owner.id, submitted.id, submitted.revision, "approve")
+    [[approved, _]] = await competitions.entries(owner.id, event.id)
+    assert approved.total == D(530)
+
+
+async def test_competition_review_queue_keeps_page_and_filters_resolved_requests(service):
+    from powerlifting_bot.competitions import Competitions
+
+    owner = await service.register(111, "Организатор", "male", D(85), "UTC")
+    competitions = Competitions(service.sessions)
+    event = await competitions.create(owner.id, "Кубок", date(2020, 1, 1))
+    for number in range(9):
+        guest = await service.register(200 + number, f"Атлет {number}", "male", D(80), "UTC")
+        await competitions.join(guest.id, event.invite)
+    with pytest.raises(ValueError):
+        await competitions.review_queue(guest.id, event.id, 0, False)
+    rows, count, page = await competitions.review_queue(owner.id, event.id, 1, False)
+    assert (len(rows), count, page) == (1, 9, 1)
+    entry, _ = await competitions.review_entry(owner.id, event.id, rows[0][0].id)
+    await competitions.moderate(owner.id, entry.id, entry.revision, "admit")
+    rows, count, page = await competitions.review_queue(owner.id, event.id, 1, False)
+    assert (len(rows), count, page) == (8, 8, 0)
+    rows, count, page = await competitions.review_queue(owner.id, event.id, 1, True)
+    assert (len(rows), count, page) == (1, 9, 1)
+    assert rows[0][0].status == "admitted"
+
+
+async def test_competition_update_preserves_published_result_until_approval(service):
+    from powerlifting_bot.competitions import Competitions, score
+
+    owner = await service.register(123, "Организатор", "male", D(85), "UTC")
+    competitions = Competitions(service.sessions)
+    event = await competitions.create(owner.id, "Кубок", date(2020, 1, 1))
+    await competitions.enroll_organizer(owner.id, event.id)
+    _, entry = await competitions.access(owner.id, event.id)
+    values = {"bodyweight": "85", "squat": "180", "bench": "130", "deadlift": "220"}
+    await competitions.submit(owner, event.id, values, entry.revision)
+    _, entry = await competitions.access(owner.id, event.id)
+    await competitions.moderate(owner.id, entry.id, entry.revision, "approve")
+    [[old, _]] = await competitions.entries(owner.id, event.id)
+    await competitions.submit(owner, event.id, {**values, "bench": "140"}, old.revision)
+    _, pending = await competitions.access(owner.id, event.id)
+    assert pending.total == D(540)
+    [[published, _]] = await competitions.entries(owner.id, event.id)
+    assert published.total == old.total
+    assert score(published) == score(old)
+    await competitions.moderate(owner.id, pending.id, pending.revision, "return", "Уточни вес")
+    [[published, _]] = await competitions.entries(owner.id, event.id)
+    assert published.total == old.total
+    _, returned = await competitions.access(owner.id, event.id)
+    await competitions.submit(owner, event.id, {**values, "bench": "145"}, returned.revision)
+    _, updated = await competitions.access(owner.id, event.id)
+    with pytest.raises(ValueError):
+        await competitions.moderate(owner.id, updated.id, pending.revision, "approve")
+    await competitions.moderate(owner.id, updated.id, updated.revision, "approve")
+    [[published, _]] = await competitions.entries(owner.id, event.id)
+    assert published.total == D(545)
+    assert published.previous_result is None
