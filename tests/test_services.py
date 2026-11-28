@@ -50,11 +50,26 @@ async def test_missing_profile_and_future_date(service):
 
 async def test_history_order_and_pagination(service):
     await service.register(123, "Атлет", "male", D(85), "UTC")
-    for day in range(1, 8):
-        await service.add_bench(123, D(100), D(85), date(2020, 1, day), str(day))
-    assert len(await service.history(123)) == 6  # five visible + next-page sentinel
-    second = await service.history(123, 1)
-    assert [row.performed_on.day for row in second] == [2, 1]
+    days = [
+        date(2026, 11, 18),
+        date(2026, 11, 14),
+        date(2026, 11, 16),
+        date(2026, 11, 18),
+        date(2026, 11, 11),
+        date(2006, 11, 28),
+        date(2026, 11, 18),
+        date(2006, 11, 19),
+    ]
+    rows = [
+        await service.add_bench(123, D(100), D(85), day, str(index))
+        for index, day in enumerate(days)
+    ]
+    first = await service.history(123, category="bench")
+    second = await service.history(123, 1, category="bench")
+    assert len(first) == 6  # five visible + next-page sentinel
+    assert [row.id for row in first[:5] + second] == [
+        rows[index].id for index in (6, 3, 0, 2, 1, 4, 5, 7)
+    ]
 
 
 async def test_edit_preserves_snapshot_and_creation_time(service):
@@ -272,7 +287,8 @@ async def test_private_competition_and_result_review(service):
     await competitions.submit(first, event.id, {**values, "bench": "140"}, returned.revision)
     with pytest.raises(ValueError):
         await competitions.moderate(owner.id, entry.id, entry.revision, "approve")
-    assert await service.history(first.telegram_id) == []
+    [diary] = await service.history(first.telegram_id, category="total")
+    assert diary.bench == D(140)
 
 
 async def test_organizer_can_submit_own_result(service):
@@ -335,6 +351,12 @@ async def test_competition_update_preserves_published_result_until_approval(serv
     await competitions.submit(owner, event.id, {**values, "bench": "140"}, old.revision)
     _, pending = await competitions.access(owner.id, event.id)
     assert pending.total == D(540)
+    [diary] = await service.history(owner.telegram_id, category="total")
+    assert diary.lifted == D(540)
+    [bench] = await service.history(owner.telegram_id, category="bench")
+    assert bench.lifted == D(140)
+    assert bench.total_result_id == diary.id
+    assert await service.diary_competition(diary) == event.id
     [[published, _]] = await competitions.entries(owner.id, event.id)
     assert published.total == old.total
     assert score(published) == score(old)
@@ -400,3 +422,36 @@ async def test_single_lift_competition_review_and_update(service, movement, form
     if movement != "bench":
         with pytest.raises(ValueError):
             await competitions.set_scoring(owner.id, event.id, "gl")
+
+
+@pytest.mark.parametrize("movement", ["bench", "total"])
+async def test_edit_competition_details_updates_diary_dates(service, movement):
+    from powerlifting_bot.competitions import Competitions
+
+    owner = await service.register(123, "Атлет", "male", D(85), "UTC")
+    guest = await service.register(456, "Гость", "male", D(80), "UTC")
+    competitions = Competitions(service.sessions)
+    event = await competitions.create(owner.id, "Кубок", date(2020, 1, 1), movement=movement)
+    await competitions.enroll_organizer(owner.id, event.id)
+    _, entry = await competitions.access(owner.id, event.id)
+    weights = {"bodyweight": "85", "bench": "130"}
+    if movement == "total":
+        weights.update(squat="180", deadlift="220")
+    await competitions.submit(owner, event.id, weights, entry.revision)
+    manual = await service.add_bench(owner.telegram_id, D(100), D(85), date(2020, 1, 1), "manual")
+    new_date = date(2020, 2, 1)
+    with pytest.raises(ValueError):
+        await competitions.edit_event(guest.id, event.id, title="Чужое", performed_on=new_date)
+    await competitions.edit_event(owner.id, event.id, title="Новый кубок", performed_on=new_date)
+    edited, entry = await competitions.access(owner.id, event.id)
+    assert edited.title == "Новый кубок"
+    assert edited.performed_on == new_date
+    assert entry.status == "submitted"
+    rows = await service.history(owner.telegram_id)
+    assert [row.performed_on for row in rows if row.id != manual.id] == [new_date] * (
+        3 if movement == "total" else 1
+    )
+    if movement == "total":
+        [total] = await service.history(owner.telegram_id, category="total")
+        assert total.performed_on == new_date
+    assert (await service.result(owner.telegram_id, manual.id)).performed_on == date(2020, 1, 1)

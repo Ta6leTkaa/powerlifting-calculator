@@ -51,6 +51,7 @@ class Form(StatesGroup):
     day = State()
     discipline = State()
     scoring = State()
+    edit_details = State()
     weights = State()
     comment = State()
 
@@ -103,8 +104,7 @@ async def card(message, competitions, user, event_id, *, edit=False):
         keys.extend(
             [
                 [("Проверить заявки", f"comp:review:{event.id}:0")],
-                [("Изменить формулу", f"comp:scoring:{event.id}")],
-                [("Заменить ссылку", f"comp:rotate:{event.id}")],
+                [("Настройки соревнования", f"comp:settings:{event.id}")],
             ]
         )
         if entry is None:
@@ -127,6 +127,29 @@ async def card(message, competitions, user, event_id, *, edit=False):
         await replace_panel(message.bot, message.chat.id, message.message_id, text, buttons(*keys))
     else:
         await message.answer(text, reply_markup=buttons(*keys))
+
+
+async def settings_panel(message, competitions, user, event_id, *, panel_id=None):
+    event, _ = await competitions.access(user.id, event_id)
+    if event.organizer_id != user.id:
+        raise ValueError("Настройки доступны организатору.")
+    link = await create_start_link(message.bot, f"comp_{event.invite}")
+    await replace_panel(
+        message.bot,
+        message.chat.id,
+        panel_id or message.message_id,
+        f"Настройки соревнования\n\n{event.title} · {event.performed_on:%d.%m.%Y}"
+        f"\nФормула: {FORMULAS[event.scoring]}\n\nСсылка для участников\n{link}",
+        buttons(
+            [
+                ("Изменить название", f"comp:rename:{event.id}"),
+                ("Изменить дату", f"comp:redate:{event.id}"),
+            ],
+            [("Изменить формулу", f"comp:scoring:{event.id}")],
+            [("Заменить ссылку", f"comp:rotate:{event.id}")],
+            [("← К соревнованию", f"comp:reviewback:{event.id}")],
+        ),
+    )
 
 
 @router.message(CommandStart(deep_link=True, magic=F.args.startswith("comp_")))
@@ -264,7 +287,7 @@ async def action(callback, state, service):
             else:
                 event_id = int(args[0])
                 await competitions.set_scoring(user.id, event_id, formula)
-                await card(message, competitions, user, event_id, edit=True)
+                await settings_panel(message, competitions, user, event_id)
             return
 
         await state.clear()
@@ -278,20 +301,46 @@ async def action(callback, state, service):
             await listing(message, competitions, user, *numbers)
         elif operation == "open":
             await card(message, competitions, user, *numbers)
+        elif operation == "settings":
+            await settings_panel(message, competitions, user, *numbers)
+        elif operation in {"rename", "redate"}:
+            event, _ = await competitions.access(user.id, *numbers)
+            if event.organizer_id != user.id:
+                raise ValueError("Редактировать соревнование может только организатор.")
+            await state.set_state(Form.edit_details)
+            await state.set_data(
+                {"event_id": event.id, "field": operation, "panel_id": message.message_id}
+            )
+            prompt = (
+                f"Текущее название: {event.title}\nВведи новое название (до 80 символов)."
+                if operation == "rename"
+                else f"Текущая дата: {event.performed_on:%d.%m.%Y}\nВведи новую дату (ДД.ММ.ГГГГ)."
+            )
+            await replace_panel(
+                message.bot,
+                message.chat.id,
+                message.message_id,
+                prompt,
+                buttons([("Отмена", f"comp:settings:{event.id}")]),
+            )
         elif operation == "scoring":
             event, _ = await competitions.access(user.id, *numbers)
             if event.organizer_id != user.id:
                 raise ValueError("Формулу выбирает организатор.")
+            formulas = competition_scoring_keyboard(f"comp:formula:{event.id}:", event.movement)
+            formulas.inline_keyboard.extend(
+                buttons([("← К настройкам", f"comp:settings:{event.id}")]).inline_keyboard
+            )
             await replace_panel(
                 message.bot,
                 message.chat.id,
                 message.message_id,
                 "Выбери формулу для таблицы результатов.",
-                competition_scoring_keyboard(f"comp:formula:{event.id}:", event.movement),
+                formulas,
             )
         elif operation == "rotate":
             await competitions.rotate(user.id, *numbers)
-            await card(message, competitions, user, *numbers)
+            await settings_panel(message, competitions, user, *numbers)
         elif operation == "review":
             await review_page(message, competitions, user, *numbers)
         elif operation == "reviewback":
@@ -440,6 +489,29 @@ async def results_page(message, competitions, user, event_id, page):
             [("← К соревнованию", f"comp:open:{event_id}")],
         ),
     )
+
+
+@router.message(Form.edit_details, form_input)
+async def edit_details(message, state, service):
+    draft = await state.get_data()
+    user = await service.user(message.from_user.id)
+    competitions = Competitions(service.sessions)
+    value = message.text.strip()
+    if draft["field"] == "rename":
+        changes = {"title": value}
+    else:
+        try:
+            changes = {"performed_on": datetime.strptime(value, "%d.%m.%Y").date()}
+        except ValueError:
+            await message.answer("Введи существующую дату в формате ДД.ММ.ГГГГ.")
+            return
+    try:
+        await competitions.edit_event(user.id, draft["event_id"], **changes)
+    except ValueError as error:
+        await message.answer(str(error))
+        return
+    await state.clear()
+    await settings_panel(message, competitions, user, draft["event_id"], panel_id=draft["panel_id"])
 
 
 @router.message(Form.title, form_input)

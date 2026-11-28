@@ -600,6 +600,9 @@ async def show_card(
         ]
     )
     source = "\n\nИз записи троеборья. Изменения доступны в её карточке." if linked_total_id else ""
+    if event_id := await service.diary_competition(row):
+        actions = [("Открыть соревнование", f"comp:open:{event_id}")]
+        source = "\n\nРезультат из заявки. Изменить его можно в карточке соревнования."
     await replace_panel(
         message.bot,
         message.chat.id,
@@ -672,6 +675,9 @@ async def record_action(callback: CallbackQuery, state: FSMContext, service: Ser
         await show_history(
             callback.message, callback.from_user.id, service, page, edit=True, category=category
         )
+        return
+    if action != "view" and await service.diary_competition(row):
+        await callback.answer("Измени результат в карточке соревнования.")
         return
     if action != "view" and getattr(row, "total_result_id", None) is not None:
         await callback.answer("Эта запись связана с троеборьем.")

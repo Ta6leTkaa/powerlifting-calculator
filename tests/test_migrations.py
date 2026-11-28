@@ -66,18 +66,51 @@ async def test_upgrade_keeps_existing_results_and_backfills_total_lifts(tmp_path
             session.add(total)
             await session.commit()
             total_id = total.id
+        migrate("upgrade", "0007")
+        async with engine.begin() as connection:
+            await connection.execute(
+                text("""
+                INSERT INTO competitions (id, organizer_id, title, performed_on, invite, movement)
+                VALUES (1, 1, 'Кубок', '2020-01-03', 'migration-test', 'total')
+            """)
+            )
+            await connection.execute(
+                text("""
+                INSERT INTO competition_entries
+                (competition_id, user_id, status, bodyweight, squat, bench, deadlift,
+                 sex, formula_version, revision)
+                VALUES (1, 1, 'submitted', 85, 210, 140, 230, 'male', 'wilks_original', 1)
+            """)
+            )
         migrate("upgrade", "head")
         migrate("check")
+        [competition_total] = [
+            row
+            for row in await service.history(123, category="total")
+            if row.submission_key.startswith("competition:")
+        ]
+        assert competition_total.lifted == Decimal(580)
+        assert (
+            len(
+                [
+                    row
+                    for row in await service.history(123)
+                    if row.total_result_id == competition_total.id
+                ]
+            )
+            == 3
+        )
         assert (await service.user(123)).scoring == "wilks"
         bench_rows = await service.history(123, category="bench")
-        assert len(bench_rows) == 2
-        assert len(await service.history(123, category="squat")) == 1
-        assert len(await service.history(123, category="deadlift")) == 1
-        linked = next(row for row in bench_rows if row.total_result_id is not None)
+        assert len(bench_rows) == 3
+        assert len(await service.history(123, category="squat")) == 2
+        assert len(await service.history(123, category="deadlift")) == 2
+        linked = next(row for row in bench_rows if row.total_result_id == total_id)
         assert linked.total_result_id == total_id
         assert linked.performed_on == date(2020, 1, 2)
         migrate("upgrade", "head")
-        assert len(await service.history(123)) == 4
+        assert len(await service.history(123)) == 6  # There are seven rows across two pages.
+        assert len(await service.history(123, page=1)) == 2
         # Downgrade removes only generated lifts, preserving the old independent bench.
         migrate("downgrade", "0002")
         async with engine.connect() as connection:

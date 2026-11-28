@@ -6,7 +6,7 @@ from sqlalchemy import delete, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
-from powerlifting_bot.db.models import LiftResult, TotalResult, User
+from powerlifting_bot.db.models import CompetitionEntry, LiftResult, TotalResult, User
 from powerlifting_bot.domain.movements import CATEGORIES, MOVEMENTS
 from powerlifting_bot.domain.scoring import FORMULAS
 from powerlifting_bot.domain.wilks import FORMULA_VERSION, parse_weight, wilks, wilks_total
@@ -117,6 +117,17 @@ class Service:
         async with self.sessions() as session:
             return await session.scalar(query.where(model.id == result_id))
 
+    async def diary_competition(self, row):
+        if not row.submission_key.startswith("competition:"):
+            return None
+        entry_id = int(row.submission_key.split(":")[1])
+        async with self.sessions() as session:
+            return await session.scalar(
+                select(CompetitionEntry.competition_id).where(
+                    CompetitionEntry.id == entry_id, CompetitionEntry.user_id == row.user_id
+                )
+            )
+
     async def update_result(
         self,
         telegram_id: int,
@@ -133,6 +144,8 @@ class Service:
             row = await session.scalar(query.where(model.id == result_id))
             if row is None:
                 raise ValueError("Запись не найдена.")
+            if row.submission_key.startswith("competition:"):
+                raise ValueError("Измени результат в карточке соревнования.")
             if row.total_result_id is not None:
                 raise ValueError("Измените эту запись через связанное троеборье.")
             user = await session.get(User, row.user_id)
@@ -155,6 +168,8 @@ class Service:
             row = await session.scalar(query.where(model.id == result_id))
             if row is None:
                 raise ValueError("Запись не найдена.")
+            if row.submission_key.startswith("competition:"):
+                raise ValueError("Эта запись связана с заявкой на соревнование.")
             if isinstance(row, LiftResult) and row.total_result_id is not None:
                 raise ValueError("Удалите эту запись через связанное троеборье.")
             if isinstance(row, TotalResult):
@@ -168,7 +183,7 @@ class Service:
         model, query = self.result_query(telegram_id, category)
         async with self.sessions() as session:
             query = (
-                query.order_by(model.performed_on.desc(), model.id.desc())
+                query.order_by(model.performed_on.desc(), model.created_at.desc(), model.id.desc())
                 .offset(max(page, 0) * 5)
                 .limit(6)
             )
@@ -275,6 +290,8 @@ class Service:
             row = await session.scalar(query.where(model.id == result_id).with_for_update())
             if row is None:
                 raise ValueError("Запись не найдена.")
+            if row.submission_key.startswith("competition:"):
+                raise ValueError("Измени результат в карточке соревнования.")
             user = await session.get(User, row.user_id)
             if performed_on > datetime.now(ZoneInfo(user.timezone)).date():
                 raise ValueError("Дата результата не может быть в будущем.")

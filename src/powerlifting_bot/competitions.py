@@ -3,13 +3,14 @@ from decimal import Decimal
 from secrets import token_urlsafe
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import and_, case, func, or_, select
+from sqlalchemy import String, and_, case, cast, func, literal, or_, select, update
 from sqlalchemy.exc import IntegrityError
 
-from powerlifting_bot.db.models import Competition, CompetitionEntry, User
+from powerlifting_bot.db.models import Competition, CompetitionEntry, LiftResult, TotalResult, User
 from powerlifting_bot.domain.movements import CATEGORIES
 from powerlifting_bot.domain.scoring import FORMULAS, points
 from powerlifting_bot.domain.wilks import FORMULA_VERSION, parse_weight, wilks
+from powerlifting_bot.services import Service
 
 RESULT_WEIGHTS = ("bodyweight", "squat", "bench", "deadlift")
 EDITABLE_STATUSES = {"admitted", "returned", "submitted", "approved"}
@@ -74,6 +75,44 @@ class Competitions:
             if formula not in allowed_formulas(event.movement):
                 raise ValueError("Формула недоступна для этой дисциплины.")
             event.scoring = formula
+            await session.commit()
+
+    async def edit_event(self, user_id, event_id, *, title=None, performed_on=None):
+        if title is not None:
+            title = title.strip()
+            if not 1 <= len(title) <= 80:
+                raise ValueError("Введи название длиной от 1 до 80 символов.")
+        async with self.sessions() as session:
+            event = await session.scalar(
+                select(Competition)
+                .where(Competition.id == event_id, Competition.organizer_id == user_id)
+                .with_for_update()
+            )
+            if event is None:
+                raise ValueError("Редактировать соревнование может только организатор.")
+            if title is not None:
+                event.title = title
+            if performed_on is not None and performed_on != event.performed_on:
+                event.performed_on = performed_on
+                keys = select(literal("competition:") + cast(CompetitionEntry.id, String)).where(
+                    CompetitionEntry.competition_id == event_id
+                )
+                totals = select(TotalResult.id).where(TotalResult.submission_key.in_(keys))
+                await session.execute(
+                    update(TotalResult)
+                    .where(TotalResult.submission_key.in_(keys))
+                    .values(performed_on=performed_on)
+                )
+                await session.execute(
+                    update(LiftResult)
+                    .where(
+                        or_(
+                            LiftResult.submission_key.in_(keys),
+                            LiftResult.total_result_id.in_(totals),
+                        )
+                    )
+                    .values(performed_on=performed_on)
+                )
             await session.commit()
 
     async def join(self, user_id, invite):
@@ -243,9 +282,35 @@ class Competitions:
             raise ValueError("Заявка недоступна.")
         return row
 
+    @staticmethod
+    async def sync_diary_result(session, entry, event, weights):
+        model = TotalResult if event.movement == "total" else LiftResult
+        key = f"competition:{entry.id}"
+        row = await session.scalar(
+            select(model).where(model.user_id == entry.user_id, model.submission_key == key)
+        )
+        if row is None:
+            row = model(user_id=entry.user_id, submission_key=key)
+            session.add(row)
+        row.performed_on = event.performed_on
+        row.bodyweight = entry.bodyweight
+        row.sex = entry.sex
+        row.formula_version = entry.formula_version
+        if event.movement == "total":
+            for movement in ("squat", "bench", "deadlift"):
+                setattr(row, movement, weights[movement])
+            await session.flush()
+            await session.refresh(row, ["updated_at"])
+            await Service.sync_total_lifts(session, row)
+        else:
+            row.movement = event.movement
+            row.lifted = weights[event.movement]
+
     async def submit(self, user, event_id, values, revision):
         async with self.sessions() as session:
-            event = await session.get(Competition, event_id)
+            event = await session.scalar(
+                select(Competition).where(Competition.id == event_id).with_for_update()
+            )
             if event is None or event.performed_on > datetime.now(ZoneInfo(user.timezone)).date():
                 raise ValueError("Заявку можно подать начиная с даты соревнования.")
             required = result_fields(event.movement)
@@ -276,6 +341,7 @@ class Competitions:
             entry.status = "submitted"
             entry.comment = None
             entry.revision += 1
+            await self.sync_diary_result(session, entry, event, weights)
             await session.commit()
 
     async def moderate(self, user_id, entry_id, revision, action, comment=None):
