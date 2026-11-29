@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import datetime, timedelta
 from decimal import Decimal
 from uuid import uuid4
 from zoneinfo import ZoneInfo
@@ -20,7 +20,7 @@ from aiogram.types import (
 from powerlifting_bot.competitions import Competitions
 from powerlifting_bot.config import Settings
 from powerlifting_bot.domain.movements import CATEGORIES, MOVEMENTS
-from powerlifting_bot.domain.scoring import FORMULAS, points_text
+from powerlifting_bot.domain.scoring import FORMULAS, points, points_text
 from powerlifting_bot.domain.wilks import parse_weight, wilks
 from powerlifting_bot.services import Service
 
@@ -560,6 +560,7 @@ async def show_history(
     keyboard = buttons(
         *([choices] if choices else []),
         *([navigation] if navigation else []),
+        [("Прогресс", f"progress:{category}:90:{page}")],
         [("← Категории", "history:categories")],
     )
     if edit:
@@ -807,6 +808,79 @@ async def saved_menu(callback: CallbackQuery, state: FSMContext):
         await show_fields(callback.message, state)
     else:
         await preview(callback.message, state)
+
+
+def progress_metric(label, values, unit):
+    first, last = values[0], values[-1]
+    text = f"{label}: {kg(last)} {unit}"
+    if len(values) == 1:
+        return text
+    low, high = min(values), max(values)
+    bars = "▁▂▃▄▅▆▇█"
+    graph = "".join(
+        bars[int((value - low) * 7 / (high - low))] if high != low else "▄" for value in values
+    )
+    change = last - first
+    sign = "+" if change > 0 else ""
+    return f"{text} ({sign}{kg(change)} {unit})\n{graph}"
+
+
+@router.callback_query(F.data.startswith("progress:"))
+async def show_progress(callback: CallbackQuery, state: FSMContext, service: Service):
+    try:
+        _, category, period, page = callback.data.split(":")
+        days, page = int(period), int(page)
+        if category not in CATEGORIES or days not in {0, 30, 90} or not 0 <= page < 2**31:
+            raise ValueError
+    except ValueError:
+        await callback.answer("Открой историю заново.")
+        return
+    await callback.answer()
+    await state.clear()
+    user = await service.user(callback.from_user.id)
+    if user is None:
+        return
+    today = datetime.now(ZoneInfo(user.timezone)).date()
+    since = today - timedelta(days=days - 1) if days else None
+    rows = await service.progress_results(callback.from_user.id, category, since)
+    text = f"Прогресс · {CATEGORIES[category]}"
+    if rows:
+        text += f"\n{rows[0].performed_on:%d.%m.%Y} — {rows[-1].performed_on:%d.%m.%Y}"
+        text += f" · замеров: {len(rows)}\n\n"
+        metrics = [
+            progress_metric(
+                "Сумма" if category == "total" else "Вес штанги", [row.lifted for row in rows], "кг"
+            ),
+            progress_metric("Масса тела", [row.bodyweight for row in rows], "кг"),
+        ]
+        scores = [
+            points(user.scoring, row.sex, row.bodyweight, row.lifted, category) for row in rows
+        ]
+        if scores[0] is not None:
+            metrics.append(
+                progress_metric(
+                    "Баллы", [round(value, 2) for value in scores], FORMULAS[user.scoring]
+                )
+            )
+        text += "\n\n".join(metrics)
+        if len(rows) > 1:
+            text += "\n\nСлева направо: от раннего замера к позднему."
+        if len(rows) == 12:
+            text += "\nПоказаны последние 12 замеров за выбранный период."
+    else:
+        text += "\n\nЗа выбранный период записей пока нет."
+    periods = [
+        (("✓ " if value == days else "") + label, f"progress:{category}:{value}:{page}")
+        for value, label in ((30, "30 дней"), (90, "90 дней"), (0, "Всё время"))
+    ]
+    message = callback.message
+    await replace_panel(
+        message.bot,
+        message.chat.id,
+        message.message_id,
+        text,
+        buttons(periods, [("← К истории", history_key(page, category))]),
+    )
 
 
 @router.callback_query()

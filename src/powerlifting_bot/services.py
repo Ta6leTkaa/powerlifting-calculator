@@ -189,6 +189,16 @@ class Service:
             )
             return list((await session.scalars(query)).all())
 
+    async def progress_results(self, telegram_id, category, since=None):
+        model, query = self.result_query(telegram_id, category)
+        if since is not None:
+            query = query.where(model.performed_on >= since)
+        query = query.order_by(
+            model.performed_on.desc(), model.created_at.desc(), model.id.desc()
+        ).limit(12)
+        async with self.sessions() as session:
+            return list(reversed((await session.scalars(query)).all()))
+
     async def best_results(self, telegram_id: int):
         """Best kilograms per discipline; a total must come from one complete performance."""
         best = {}
