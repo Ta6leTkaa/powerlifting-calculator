@@ -455,3 +455,24 @@ async def test_edit_competition_details_updates_diary_dates(service, movement):
         [total] = await service.history(owner.telegram_id, category="total")
         assert total.performed_on == new_date
     assert (await service.result(owner.telegram_id, manual.id)).performed_on == date(2020, 1, 1)
+
+
+async def test_multi_rep_sets_stay_out_of_actual_records_and_graph(service):
+    from powerlifting_bot.domain.sets import estimated_max, parse_set
+
+    await service.register(123, "Атлет", "male", D(85), "UTC")
+    day = date(2020, 1, 2)
+    await service.add_bench(123, D(100), D(85), day, "single")
+    weight, reps = parse_set("105,5 х 5")
+    row = await service.add_lift(123, weight, D(85), day, "set", reps=reps)
+    assert estimated_max(weight, reps).quantize(D(".1")) == D("123.1")
+    assert [result.reps for result in await service.history(123)] == [5, 1]
+    assert (await service.best_results(123))["bench"].lifted == D(100)
+    assert [result.reps for result in await service.progress_results(123, "bench")] == [1]
+    assert [
+        result.reps for result in await service.progress_results(123, "bench", estimated=True)
+    ] == [1, 5]
+    updated = await service.update_result(123, row.id, weight, D(85), day, reps=3)
+    assert updated.reps == 3
+    with pytest.raises(ValueError):
+        parse_set("105 × 9")

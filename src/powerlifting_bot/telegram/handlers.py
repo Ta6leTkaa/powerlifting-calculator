@@ -21,6 +21,7 @@ from powerlifting_bot.competitions import Competitions
 from powerlifting_bot.config import Settings
 from powerlifting_bot.domain.movements import CATEGORIES, MOVEMENTS
 from powerlifting_bot.domain.scoring import FORMULAS, points, points_text
+from powerlifting_bot.domain.sets import estimated_max, parse_set
 from powerlifting_bot.domain.wilks import parse_weight, wilks
 from powerlifting_bot.services import Service
 
@@ -205,7 +206,7 @@ async def start_result(
             "Дата и масса тела будут общими.\n\nПрисед — сколько кг?"
         )
         if movement == "total"
-        else (f"{CATEGORIES[movement]} — введите поднятый вес в кг. Например: 100,5.")
+        else (f"{CATEGORIES[movement]} — введи вес или подход. Например: 100,5 или 100 × 5.")
     )
     await message.answer(text)
 
@@ -241,13 +242,16 @@ async def entry_category(callback: CallbackQuery, state: FSMContext, service: Se
 
 
 def score_for(data, formula=None):
-    return points_text(
+    reps = data.get("reps", 1)
+    weight = estimated_max(Decimal(data["lifted"]), reps)
+    rendered = points_text(
         formula or data.get("scoring", "wilks"),
         data["sex"],
         Decimal(data["bodyweight"]),
-        Decimal(data["lifted"]),
+        weight,
         data["movement"],
     )
+    return f"≈ {rendered}" if reps > 1 and not rendered.endswith("неприменим") else rendered
 
 
 def lift_text(data):
@@ -256,7 +260,12 @@ def lift_text(data):
             "\n".join(f"{label}: {kg(data['lifts'][key])} кг" for key, label in MOVEMENTS.items())
             + f"\nСумма: {kg(data['lifted'])} кг"
         )
-    return f"{CATEGORIES[data.get('movement', 'bench')]}: {kg(data['lifted'])} кг"
+    text = f"{CATEGORIES[data['movement']]}: {kg(data['lifted'])} кг"
+    reps = data.get("reps", 1)
+    if reps > 1:
+        estimate = estimated_max(Decimal(data["lifted"]), reps)
+        text += f" × {reps}\nРасчётный максимум: ≈ {kg(round(estimate, 1))} кг"
+    return text
 
 
 def history_key(page, category):
@@ -338,12 +347,16 @@ async def preview(message: Message, state: FSMContext):
 
 @router.message(Bench.lifted, ~F.text.startswith("/"), F.text != "История")
 async def lifted(message: Message, state: FSMContext):
+    data = await state.get_data()
     try:
-        value = parse_weight(message.text or "")
+        if data["movement"] == "total":
+            value = parse_weight(message.text or "")
+        else:
+            value, reps = parse_set(message.text or "", data.get("reps", 1))
+            await state.update_data(reps=reps)
     except ValueError as error:
         await message.answer(str(error))
         return
-    data = await state.get_data()
     if data.get("movement") == "total":
         lifts = dict(data["lifts"])
         lifts[data["input_movement"]] = str(value)
@@ -494,6 +507,7 @@ async def save(callback: CallbackQuery, state: FSMContext, service: Service):
                 await service.add_total(submission_key=data["submission_key"], **values)
         else:
             values["lifted"] = Decimal(data["lifted"])
+            values["reps"] = data.get("reps", 1)
             if data.get("result_id"):
                 await service.update_result(
                     result_id=data["result_id"], category=data.get("movement", "bench"), **values
@@ -539,8 +553,10 @@ async def show_history(
     choices = []
     for number, row in enumerate(rows[:5], start=1):
         score = score_for(row_data(row), user.scoring)
+        reps = getattr(row, "reps", 1)
+        suffix = f" × {reps}" if reps > 1 else ""
         entries.append(
-            f"{number}. {row.performed_on:%d.%m.%Y} · {CATEGORIES[row.movement]} {kg(row.lifted)} кг · {score}"
+            f"{number}. {row.performed_on:%d.%m.%Y} · {CATEGORIES[row.movement]} {kg(row.lifted)} кг{suffix} · {score}"
         )
         choices.append((str(number), record_key("view", row.id, page, category)))
     navigation = []
@@ -749,6 +765,7 @@ def row_data(row):
     data = {
         "movement": row.movement,
         "lifted": str(row.lifted),
+        "reps": getattr(row, "reps", 1),
         "bodyweight": str(row.bodyweight),
         "sex": row.sex,
         "performed_on": row.performed_on.isoformat(),
@@ -828,7 +845,10 @@ def progress_metric(label, values, unit):
 @router.callback_query(F.data.startswith("progress:"))
 async def show_progress(callback: CallbackQuery, state: FSMContext, service: Service):
     try:
-        _, category, period, page = callback.data.split(":")
+        _, category, period, page, *mode = callback.data.split(":")
+        estimated = mode == ["estimate"]
+        if mode and (not estimated or category == "total"):
+            raise ValueError
         days, page = int(period), int(page)
         if category not in CATEGORIES or days not in {0, 30, 90} or not 0 <= page < 2**31:
             raise ValueError
@@ -842,19 +862,27 @@ async def show_progress(callback: CallbackQuery, state: FSMContext, service: Ser
         return
     today = datetime.now(ZoneInfo(user.timezone)).date()
     since = today - timedelta(days=days - 1) if days else None
-    rows = await service.progress_results(callback.from_user.id, category, since)
+    rows = await service.progress_results(
+        callback.from_user.id, category, since, estimated=estimated
+    )
     text = f"Прогресс · {CATEGORIES[category]}"
+    if estimated:
+        text += "\nРасчётный максимум по Эпли"
     if rows:
+        weights = [estimated_max(row.lifted, row.reps) if estimated else row.lifted for row in rows]
         text += f"\n{rows[0].performed_on:%d.%m.%Y} — {rows[-1].performed_on:%d.%m.%Y}"
         text += f" · замеров: {len(rows)}\n\n"
         metrics = [
             progress_metric(
-                "Сумма" if category == "total" else "Вес штанги", [row.lifted for row in rows], "кг"
+                "Оценка 1ПМ" if estimated else ("Сумма" if category == "total" else "Вес штанги"),
+                [round(weight, 2) for weight in weights],
+                "кг",
             ),
             progress_metric("Масса тела", [row.bodyweight for row in rows], "кг"),
         ]
         scores = [
-            points(user.scoring, row.sex, row.bodyweight, row.lifted, category) for row in rows
+            points(user.scoring, row.sex, row.bodyweight, weight, category)
+            for row, weight in zip(rows, weights, strict=True)
         ]
         if scores[0] is not None:
             metrics.append(
@@ -870,16 +898,30 @@ async def show_progress(callback: CallbackQuery, state: FSMContext, service: Ser
     else:
         text += "\n\nЗа выбранный период записей пока нет."
     periods = [
-        (("✓ " if value == days else "") + label, f"progress:{category}:{value}:{page}")
+        (
+            ("✓ " if value == days else "") + label,
+            f"progress:{category}:{value}:{page}" + (":estimate" if estimated else ""),
+        )
         for value, label in ((30, "30 дней"), (90, "90 дней"), (0, "Всё время"))
     ]
+    modes = []
+    if category != "total":
+        prefix = f"progress:{category}:{days}:{page}"
+        modes = [
+            [
+                (
+                    "Фактический" if estimated else "Расчётный",
+                    prefix if estimated else prefix + ":estimate",
+                )
+            ]
+        ]
     message = callback.message
     await replace_panel(
         message.bot,
         message.chat.id,
         message.message_id,
         text,
-        buttons(periods, [("← К истории", history_key(page, category))]),
+        buttons(periods, *modes, [("← К истории", history_key(page, category))]),
     )
 
 

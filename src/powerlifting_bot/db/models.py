@@ -55,6 +55,7 @@ class LiftResult(Base):
         nullable=True,
     )
     movement: Mapped[str] = mapped_column(String(16))
+    reps: Mapped[int] = mapped_column(server_default="1")
     lifted: Mapped[Decimal] = mapped_column(Numeric(6, 2))
     bodyweight: Mapped[Decimal] = mapped_column(Numeric(6, 2))
     sex: Mapped[str] = mapped_column(String(10))

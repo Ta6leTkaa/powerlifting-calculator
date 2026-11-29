@@ -9,6 +9,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker
 from powerlifting_bot.db.models import CompetitionEntry, LiftResult, TotalResult, User
 from powerlifting_bot.domain.movements import CATEGORIES, MOVEMENTS
 from powerlifting_bot.domain.scoring import FORMULAS
+from powerlifting_bot.domain.sets import validate_reps
 from powerlifting_bot.domain.wilks import FORMULA_VERSION, parse_weight, wilks, wilks_total
 
 
@@ -64,7 +65,9 @@ class Service:
         performed_on: date,
         submission_key: str,
         movement: str = "bench",
+        reps: int = 1,
     ):
+        validate_reps(reps)
         if movement not in MOVEMENTS:
             raise ValueError("Неизвестное движение.")
         lifted = parse_weight(str(lifted))
@@ -80,6 +83,7 @@ class Service:
             result = LiftResult(
                 user_id=user_id,
                 movement=movement,
+                reps=reps,
                 lifted=lifted,
                 bodyweight=bodyweight,
                 sex=user.sex,
@@ -136,6 +140,7 @@ class Service:
         bodyweight: Decimal,
         performed_on: date,
         category=None,
+        reps: int | None = None,
     ):
         if category == "total":
             raise ValueError("Для троеборья укажите все три движения.")
@@ -155,6 +160,8 @@ class Service:
             lifted = parse_weight(str(lifted))
             bodyweight = parse_weight(str(bodyweight))
             wilks(row.sex, bodyweight, lifted)
+            if reps is not None:
+                row.reps = validate_reps(reps)
             row.lifted = lifted
             row.bodyweight = bodyweight
             row.performed_on = performed_on
@@ -189,8 +196,10 @@ class Service:
             )
             return list((await session.scalars(query)).all())
 
-    async def progress_results(self, telegram_id, category, since=None):
+    async def progress_results(self, telegram_id, category, since=None, *, estimated=False):
         model, query = self.result_query(telegram_id, category)
+        if model is LiftResult and not estimated:
+            query = query.where(LiftResult.reps == 1)
         if since is not None:
             query = query.where(model.performed_on >= since)
         query = query.order_by(
@@ -205,6 +214,8 @@ class Service:
         async with self.sessions() as session:
             for category in CATEGORIES:
                 model, query = self.result_query(telegram_id, category)
+                if model is LiftResult:
+                    query = query.where(LiftResult.reps == 1)
                 weight = (
                     TotalResult.squat + TotalResult.bench + TotalResult.deadlift
                     if category == "total"
